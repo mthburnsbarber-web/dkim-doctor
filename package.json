@@ -1,7 +1,12 @@
 {
   "name": "dkim-doctor",
-  "version": "1.0.0",
-  "private": true,
+  "version": "1.0.1",
+  "description": "One-shot SPF, DKIM and DMARC health check that probes the selectors providers really use",
+  "license": "MIT",
+  "repository": "github:mthburnsbarber-web/dkim-doctor",
+  "bin": {
+    "dkim-doctor": "./dkim-doctor.mjs"
+  },
   "type": "module",
   "engines": {
     "node": ">=20"

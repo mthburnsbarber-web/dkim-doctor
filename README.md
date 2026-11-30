@@ -34,6 +34,12 @@ selector your provider actually signs with.
 
 ## Usage
 
+Nothing to install:
+
+```bash
+npx github:mthburnsbarber-web/dkim-doctor example.com
+```
+
 ```
 dkim-doctor <domain> [domain ...] [--selectors a,b,c]
 ```
@@ -42,7 +48,7 @@ Exit codes: `0` healthy, `1` problems, `2` usage error — cron it weekly and
 alert on non-zero, because DNS changes, keys get revoked, and nobody notices
 until reply rates crater.
 
-Zero dependencies. Node 18+.
+Zero dependencies. Node 20 or newer.
 
 ## Free templates
 

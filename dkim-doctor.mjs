@@ -13,7 +13,10 @@
 //
 // Exit codes: 0 all domains healthy, 1 problems found, 2 usage error.
 
+import { randomBytes } from "node:crypto";
 import { promises as dns } from "node:dns";
+import { realpathSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 
 const COMMON_SELECTORS = [
   "default", "mail", "smtp", "dkim", "k1", "k2", "k3", "s1", "s2", "s3",
@@ -21,24 +24,6 @@ const COMMON_SELECTORS = [
   "privateemail", "protonmail", "mandrill", "mailjet", "sendgrid", "smtpapi",
   "amazonses", "everlytickey1", "mxvault", "dk",
 ];
-
-const args = process.argv.slice(2);
-const domains = [];
-let selectors = COMMON_SELECTORS;
-for (let i = 0; i < args.length; i++) {
-  if (args[i] === "--selectors") selectors = String(args[++i]).split(",").map(s => s.trim()).filter(Boolean);
-  else if (args[i].startsWith("--")) { console.error(`unknown flag ${args[i]}`); process.exit(2); }
-  else domains.push(args[i]);
-}
-if (domains.length === 0) {
-  console.error("usage: dkim-doctor <domain> [domain ...] [--selectors a,b,c]");
-  process.exit(2);
-}
-
-const txt = async (name) => {
-  try { return (await dns.resolveTxt(name)).map(parts => parts.join("")); }
-  catch { return []; }
-};
 
 function rsaBits(p) {
   // Rough RSA key size from the base64 public key length.
@@ -49,12 +34,28 @@ function rsaBits(p) {
   return null;
 }
 
-let problems = 0;
-const warn = (msg) => { problems++; console.log(`  ✗ ${msg}`); };
-const ok = (msg) => console.log(`  ✓ ${msg}`);
+// Nothing published is an answer. A lookup that failed is not, and is never reported as a missing record.
+const NOTHING = new Set(["ENOTFOUND", "ENODATA"]);
 
-for (const domain of domains) {
-  console.log(`\n${domain}`);
+export async function diagnose(domain, selectors, { resolveTxt = dns.resolveTxt, say = console.log } = {}) {
+  let problems = 0;
+  const warn = (msg) => { problems++; say(`  ✗ ${msg}`); };
+  const ok = (msg) => say(`  ✓ ${msg}`);
+  const failed = new Set();
+  const txt = async (name) => {
+    try { return (await resolveTxt(name)).map(parts => parts.join("")); }
+    catch (error) {
+      if (!NOTHING.has(error.code)) failed.add(`${name} (${error.code ?? error.message})`);
+      return [];
+    }
+  };
+  const finish = () => {
+    if (failed.size) warn(`DNS: ${failed.size} lookup(s) failed, so the results above may be incomplete: ${[...failed].slice(0, 3).join(", ")}`);
+    return problems;
+  };
+  say(`\n${domain}`);
+
+  
 
   // --- SPF ---
   const spf = (await txt(domain)).filter(r => r.toLowerCase().startsWith("v=spf1"));
@@ -74,24 +75,28 @@ for (const domain of domains) {
   if (dmarc.length === 0) warn("DMARC: no record at _dmarc — mailbox providers increasingly require one");
   else {
     const policy = (dmarc[0].match(/\bp=([a-z]+)/i) || [])[1] || "?";
-    if (policy === "none") console.log(`  ~ DMARC: p=none (monitoring only) — ${dmarc[0]}`);
+    if (policy === "none") say(`  ~ DMARC: p=none (monitoring only) — ${dmarc[0]}`);
     else ok(`DMARC: p=${policy}`);
   }
 
   // --- DKIM ---
   const found = [];
+  // A wildcard answers for every name. An empty key there says the domain signs nothing; it is not a revoked key per selector.
+  const any = (await txt(`${randomBytes(6).toString("hex")}._domainkey.${domain}`)).find(r => /(^|;)\s*p=/.test(r));
+  if (any && !/p=[^;\s]/.test(any)) say("  ~ DKIM: empty wildcard key — the domain declares that it signs no mail");
   await Promise.all(selectors.map(async (sel) => {
     const records = await txt(`${sel}._domainkey.${domain}`);
     const rec = records.find(r => /(^|;)\s*p=/.test(r));
-    if (rec) {
+    if (rec && rec !== any) {
       const p = (rec.match(/p=([^;\s]+)/) || [])[1] || "";
       if (!p) found.push({ sel, note: "REVOKED (empty p=)" });
       else found.push({ sel, note: `${rsaBits(p) ?? "?"}-bit key` });
     }
   }));
+  if (found.length === 0 && any) return finish();
   if (found.length === 0) {
     warn(`DKIM: no key under ${selectors.length} probed selectors`);
-    console.log("    → ground truth: send yourself a message and read header.s= in Authentication-Results");
+    say("    → ground truth: send yourself a message and read header.s= in Authentication-Results");
   } else {
     for (const f of found) {
       if (f.note.startsWith("REVOKED")) warn(`DKIM: selector "${f.sel}" is ${f.note}`);
@@ -101,7 +106,29 @@ for (const domain of domains) {
       }
     }
   }
+
+  return finish();
 }
 
-console.log(`\n${problems === 0 ? "HEALTHY" : problems + " problem(s) found"} across ${domains.length} domain(s)`);
-process.exit(problems === 0 ? 0 : 1);
+async function main(args) {
+  const domains = [];
+  let selectors = COMMON_SELECTORS;
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--selectors") selectors = String(args[++i]).split(",").map(s => s.trim()).filter(Boolean);
+    else if (args[i].startsWith("--")) { console.error(`unknown flag ${args[i]}`); return 2; }
+    else domains.push(args[i]);
+  }
+  if (domains.length === 0) {
+    console.error("usage: dkim-doctor <domain> [domain ...] [--selectors a,b,c]");
+    return 2;
+  }
+  let problems = 0;
+  for (const domain of domains) problems += await diagnose(domain, selectors);
+  console.log(`\n${problems === 0 ? "HEALTHY" : problems + " problem(s) found"} across ${domains.length} domain(s)`);
+  return problems === 0 ? 0 : 1;
+}
+
+// npx runs this file through a link, so the real paths are compared.
+if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  process.exitCode = await main(process.argv.slice(2));
+}
